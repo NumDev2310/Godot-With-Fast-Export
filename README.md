@@ -29,4 +29,4 @@ This is a fork of [Godot Engine](https://github.com/godotengine/godot) (`4.9-dev
 
 ### Fork status
 
-Unfortunately, the Godot team does not seem to welcome code that was principally coded with AI assistance, so I'll be maintaining the fork here for other big game projects that might benefit from these gains of performance. 
+Unfortunately, the Godot team does not seem to welcome code that was principally coded with AI assistance; they have chosen not to integrate these optimizations in [Proposal 127063](https://github.com/godotengine/godot/pull/127063), so I'll be maintaining the fork here for other big game projects that might benefit from these gains of performance. 
