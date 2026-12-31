@@ -20,6 +20,8 @@ This is a fork of [Godot Engine](https://github.com/godotengine/godot) (`4.9-dev
 | **`scale-12k`** (`22,405` entries) | Linux After Win (`vulkan`) | `146.82s` *(6/72 scene shaders)* | **`14.27s`** *(72/72 scene shaders)* | **`10.29x faster`** + fixes `66` missing Vulkan scene groups |
 | **`scale-12k`** (`22,405` entries) | Linux Warm (`vulkan`) | `155.68s` *(6/72 scene shaders)* | **`9.38s`** *(72/72 scene shaders)* | **`16.60x faster`** |
 
+* scale-12k is a simple benchmark project that demonstrates the weaknesses of Godot for asset-heavy games. You can download the generator script here [generator script](https://github.com/user-attachments/files/37047741/generate_scale_project.py).
+
 ### Branches
 
 - **`all-4-prs-combined`:** Recommended branch with all four export and `ShaderBaker` improvements integrated together.
