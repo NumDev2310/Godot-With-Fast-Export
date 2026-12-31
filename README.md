@@ -1,6 +1,6 @@
 # Godot Engine — With much faster build times for big games
 
-This is a fork of [Godot Engine](https://github.com/godotengine/godot) (`4.9-dev`) focused on **much faster project export and shader baking build times**, drop-in compatible with standard Godot projects and `.pck` formats. The gains in performance for the build system are particularly striking on big games with `10,000+`-asset. Importantly, this fork does not change the final exported packages; it simply fixes a few bugs that are at the root of the slow building times of Godot and parallelizes the building process so that you get your exports quicker.
+This is a fork of [Godot Engine](https://github.com/godotengine/godot) (`4.9-dev`) focused on **much faster project export and shader baking build times**, drop-in compatible with standard Godot projects and `.pck` formats. The gains in performance for the build system are particularly striking on big games with `10,000+` assets. Importantly, this fork does not change the final exported packages; it simply fixes a few bugs that are at the root of the slow building times of Godot, optimizes the delta-friendliness of `.pck` files, and parallelizes the building process so that you get your exports quicker.
 
 ### Highlights & Build-Time Gains
 
