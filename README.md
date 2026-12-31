@@ -1,3 +1,21 @@
+# Godot Engine — Fast Export & ShaderBaker Fork
+
+This is a fork of [Godot Engine](https://github.com/godotengine/godot) focused on **much faster project export and shader baking build times** for **Godot 4.8 Stable** and **4.9-dev**, drop-in compatible with standard Godot projects and `.pck` files.
+
+### Highlights & Build-Time Gains
+
+- **`1.5x–1.7x` faster** repeat exports on small and medium 3D projects (such as `godotengine/tps-demo` and `Material Maker`).
+- **Up to `16x` faster** warm exports (`155.8s` → `9.5s`) and **`3x` faster** cold exports on `10,000+`-asset 3D projects—cutting a multi-platform release pipeline from **`90 minutes` down to `9 minutes`**.
+- **Cross-build `ShaderBaker` reuse & multi-API fix:** Reuses previously baked shaders across builds, automatically invalidates edited shaders, and fixes missing 3D scene shaders when exporting across graphics APIs (such as Windows `Direct3D 12` followed by Linux `Vulkan`).
+- **Multi-core, delta-friendly `.pck` packing:** Parallelizes `.import` preparation and `.pck` file I/O + hashing across CPU cores, removes large-project export bottlenecks, and produces deterministic `.pck` archives for smaller patch/CDN updates.
+
+### Branches
+
+- **[`4.8-all-prs-combined`](https://github.com/NumDev2310/godot/tree/4.8-all-prs-combined) *(Recommended — Godot 4.8 Stable)*:** All four export and `ShaderBaker` improvements on official `4.8-stable`—compatible out of the box with official `4.8.stable` export templates from [godotengine.org](https://godotengine.org/download).
+- **[`all-4-prs-combined`](https://github.com/NumDev2310/godot/tree/all-4-prs-combined) *(Godot 4.9-dev)*:** The same four improvements on upstream `master` (`4.9-dev`), alongside individual single-commit branches (`pr1-*` through `pr4-*`; see [`godot-proposals#15970`](https://github.com/godotengine/godot-proposals/issues/15970) for benchmarks and details).
+
+---
+
 # Godot Engine
 
 <p align="center">

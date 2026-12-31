@@ -157,6 +157,9 @@ CharString ShaderRD::_decompress_code(const uint8_t *p_compressed, int p_compres
 	return code;
 }
 
+// Official 4.8-stable commit hash so baked shader cache keys remain binary-compatible with official 4.8.stable export templates.
+static constexpr const char *GODOT_4_8_STABLE_SHADER_CACHE_HASH = "6b1d9928daae3867beddb1110a99468b4b09cf34";
+
 void ShaderRD::setup(const char *p_vertex_code, const char *p_fragment_code, const char *p_compute_code, const char *p_name) {
 	name = p_name;
 
@@ -177,7 +180,7 @@ void ShaderRD::setup(const char *p_vertex_code, const char *p_fragment_code, con
 	tohash.append("[GodotVersionNumber]");
 	tohash.append(GODOT_VERSION_NUMBER);
 	tohash.append("[GodotVersionHash]");
-	tohash.append(GODOT_VERSION_HASH);
+	tohash.append(GODOT_4_8_STABLE_SHADER_CACHE_HASH);
 	tohash.append("[Vertex]");
 	tohash.append(p_vertex_code ? p_vertex_code : "");
 	tohash.append("[Fragment]");
@@ -214,7 +217,7 @@ void ShaderRD::setup_raytracing(const char *p_raygen_code, const char *p_any_hit
 	tohash.append("[GodotVersionNumber]");
 	tohash.append(GODOT_VERSION_NUMBER);
 	tohash.append("[GodotVersionHash]");
-	tohash.append(GODOT_VERSION_HASH);
+	tohash.append(GODOT_4_8_STABLE_SHADER_CACHE_HASH);
 	tohash.append("[Raygen]");
 	tohash.append(p_raygen_code ? p_raygen_code : "");
 	tohash.append("[AnyHit]");
