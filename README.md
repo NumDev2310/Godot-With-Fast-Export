@@ -25,7 +25,7 @@ This is a fork of [Godot Engine](https://github.com/godotengine/godot) (**Godot 
 ### Branches
 
 - **[`4.8-all-prs-combined`](https://github.com/NumDev2310/Godot-With-Fast-Export/tree/4.8-all-prs-combined) *(Recommended — Godot 4.8 Stable)*:** All four export and `ShaderBaker` improvements on official `4.8-stable`—compatible out of the box with official `4.8.stable` export templates from [godotengine.org](https://godotengine.org/download).
-- **[`all-4-prs-combined`](https://github.com/NumDev2310/Godot-With-Fast-Export/tree/all-4-prs-combined) *(Godot 4.9-dev)*:** All four export and `ShaderBaker` improvements integrated together on `4.9-dev` (`master`).
+- **[`4.9-dev-all-prs-combined`](https://github.com/NumDev2310/Godot-With-Fast-Export/tree/4.9-dev-all-prs-combined) *(Godot 4.9-dev)*:** All four export and `ShaderBaker` improvements integrated together on `4.9-dev` (`master`).
 - **`pr1-*` through `pr4-*`:** Individual single-commit branches forked directly from upstream `master` (`b729a56c89`) for developers who prefer to cherry-pick specific changes.
 
 ### Fork status
