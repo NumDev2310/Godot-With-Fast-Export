@@ -1,94 +1,33 @@
-# Godot Engine — Fast Export & ShaderBaker Fork
+# Godot Engine — With much faster build times for big games
 
-This is a fork of [Godot Engine](https://github.com/godotengine/godot) focused on **much faster project export and shader baking build times** for **Godot 4.8 Stable** and **4.9-dev**, drop-in compatible with standard Godot projects and `.pck` files.
+This is a fork of [Godot Engine](https://github.com/godotengine/godot) (**Godot 4.8 Stable** and `4.9-dev`) focused on **much faster project export and shader baking build times**, drop-in compatible with standard Godot projects and `.pck` formats. The gains in performance for the build system are particularly striking on big games with `10,000+` assets. Importantly, this fork does not change the final exported packages; it simply fixes a few bugs that are at the root of the slow building times of Godot, optimizes the delta-friendliness of `.pck` files, and parallelizes the building process so that you get your exports quicker.
 
 ### Highlights & Build-Time Gains
 
 - **`1.5x–1.7x` faster** repeat exports on small and medium 3D projects (such as `godotengine/tps-demo` and `Material Maker`).
-- **Up to `16x` faster** warm exports (`155.8s` → `9.5s`) and **`3x` faster** cold exports on `10,000+`-asset 3D projects—cutting a multi-platform release pipeline from **`90 minutes` down to `9 minutes`**.
-- **Cross-build `ShaderBaker` reuse & multi-API fix:** Reuses previously baked shaders across builds, automatically invalidates edited shaders, and fixes missing 3D scene shaders when exporting across graphics APIs (such as Windows `Direct3D 12` followed by Linux `Vulkan`).
-- **Multi-core, delta-friendly `.pck` packing:** Parallelizes `.import` preparation and `.pck` file I/O + hashing across CPU cores, removes large-project export bottlenecks, and produces deterministic `.pck` archives for smaller patch/CDN updates.
+- **Up to `16x` faster** warm exports (`155.8s` → `9.5s`) and **`3x` faster** cold exports on `10,000+`-asset 3D projects. For our commercial multi-platform release pipeline for instance, the entire build flow went from **`90 minutes` down to `9 minutes`**.
+- **Cross-build `ShaderBaker` reuse & multi-API fix:** Reuses previously baked shaders across builds, automatically invalidates edited `.gdshader` / `.gdshaderinc` dependencies, and fixes missing 3D scene shaders when exporting across graphics APIs (such as Windows `Direct3D 12` followed by Linux `Vulkan`).
+- **Multi-core, delta-friendly `.pck` packing:** Parallelizes `.import` preparation and `.pck` file I/O + MD5 hashing across CPU cores, eliminates quadratic UID lookup and CLI log bottlenecks on large asset counts, and outputs deterministic `.pck` archives for smaller patch/CDN deltas.
+
+| Project | Export Scenario | Regular Godot | Godot-With-Fast-Export | Speedup & Correctness Impact |
+| :--- | :--- | :---: | :---: | :--- |
+| **`godotengine/tps-demo`** | Win Warm (`d3d12`) | `9.46s` | **`5.68s`** | **`1.67x faster`** |
+| **`godotengine/tps-demo`** | Linux Warm (`vulkan`) | `7.65s` *(6/90 scene shaders)* | **`5.68s`** *(90/90 scene shaders)* | **`1.35x faster`** + fixes `84` missing Vulkan scene groups |
+| **`RodZill4/material-maker`** | Win Warm (`d3d12`) | `13.28s` | **`8.94s`** | **`1.49x faster`** |
+| **`RodZill4/material-maker`** | Linux Warm (`vulkan`) | `10.41s` *(6/30 scene shaders)* | **`8.87s`** *(30/30 scene shaders)* | **`1.17x faster`** + fixes `24` missing Vulkan scene groups |
+| **`scale-12k`** (`22,405` entries) | Win Cold (`d3d12`) | `390.56s` | **`129.96s`** | **`3.01x faster`** |
+| **`scale-12k`** (`22,405` entries) | Win Warm (`d3d12`) | `155.83s` | **`9.46s`** | **`16.47x faster`** (`11,095` res + `146` shader groups reused) |
+| **`scale-12k`** (`22,405` entries) | Linux After Win (`vulkan`) | `146.82s` *(6/72 scene shaders)* | **`14.27s`** *(72/72 scene shaders)* | **`10.29x faster`** + fixes `66` missing Vulkan scene groups |
+| **`scale-12k`** (`22,405` entries) | Linux Warm (`vulkan`) | `155.68s` *(6/72 scene shaders)* | **`9.38s`** *(72/72 scene shaders)* | **`16.60x faster`** |
+
+* scale-12k is a simple benchmark project that demonstrates the weaknesses of Godot for asset-heavy games. You can download the generator script [here](https://github.com/user-attachments/files/37047741/generate_scale_project.py).
 
 ### Branches
 
-- **[`4.8-all-prs-combined`](https://github.com/NumDev2310/godot/tree/4.8-all-prs-combined) *(Recommended — Godot 4.8 Stable)*:** All four export and `ShaderBaker` improvements on official `4.8-stable`—compatible out of the box with official `4.8.stable` export templates from [godotengine.org](https://godotengine.org/download).
-- **[`all-4-prs-combined`](https://github.com/NumDev2310/godot/tree/all-4-prs-combined) *(Godot 4.9-dev)*:** The same four improvements on upstream `master` (`4.9-dev`), alongside individual single-commit branches (`pr1-*` through `pr4-*`; see [`godot-proposals#15970`](https://github.com/godotengine/godot-proposals/issues/15970) for benchmarks and details).
+- **[`4.8-all-prs-combined`](https://github.com/NumDev2310/Godot-With-Fast-Export/tree/4.8-all-prs-combined) *(Recommended — Godot 4.8 Stable)*:** All four export and `ShaderBaker` improvements on official `4.8-stable`—compatible out of the box with official `4.8.stable` export templates from [godotengine.org](https://godotengine.org/download).
+- **[`all-4-prs-combined`](https://github.com/NumDev2310/Godot-With-Fast-Export/tree/all-4-prs-combined) *(Godot 4.9-dev)*:** All four export and `ShaderBaker` improvements integrated together on `4.9-dev` (`master`).
+- **`pr1-*` through `pr4-*`:** Individual single-commit branches forked directly from upstream `master` (`b729a56c89`) for developers who prefer to cherry-pick specific changes.
 
----
+### Fork status
 
-# Godot Engine
-
-<p align="center">
-  <a href="https://godotengine.org">
-    <img src="misc/logo/logo_outlined.svg" width="400" alt="Godot Engine logo">
-  </a>
-</p>
-
-## 2D and 3D cross-platform game engine
-
-**[Godot Engine](https://godotengine.org) is a feature-packed, cross-platform
-game engine to create 2D and 3D games from a unified interface.** It provides a
-comprehensive set of [common tools](https://godotengine.org/features), so that
-users can focus on making games without having to reinvent the wheel. Games can
-be exported with one click to a number of platforms, including the major desktop
-platforms (Linux, macOS, Windows), mobile platforms (Android, iOS), as well as
-Web-based platforms and [consoles](https://godotengine.org/consoles).
-
-## Free, open source and community-driven
-
-Godot is completely free and open source under the very permissive [MIT license](https://godotengine.org/license).
-No strings attached, no royalties, nothing. The users' games are theirs, down
-to the last line of engine code. Godot's development is fully independent and
-community-driven, empowering users to help shape their engine to match their
-expectations. It is supported by the [Godot Foundation](https://godot.foundation/)
-not-for-profit.
-
-Before being open sourced in [February 2014](https://github.com/godotengine/godot/commit/0b806ee0fc9097fa7bda7ac0109191c9c5e0a1ac),
-Godot had been developed by [Juan Linietsky](https://github.com/reduz) and
-[Ariel Manzur](https://github.com/punto-) for several years as an in-house
-engine, used to publish several work-for-hire titles.
-
-![Screenshot of a 3D scene in the Godot Engine editor](https://raw.githubusercontent.com/godotengine/godot-design/master/screenshots/editor_tps_demo_1920x1080.jpg)
-
-## Getting the engine
-
-### Binary downloads
-
-Official binaries for the Godot editor and the export templates can be found
-[on the Godot website](https://godotengine.org/download).
-
-### Compiling from source
-
-[See the official docs](https://docs.godotengine.org/en/latest/engine_details/development/compiling)
-for compilation instructions for every supported platform.
-
-## Community and contributing
-
-Godot is not only an engine but an ever-growing community of users and engine
-developers. The main community channels are listed [on the homepage](https://godotengine.org/community).
-
-The best way to get in touch with the core engine developers is to join the
-[Godot Contributors Chat](https://chat.godotengine.org).
-
-To get started contributing to the project, see the [contributing guide](CONTRIBUTING.md).
-This document also includes guidelines for reporting bugs.
-
-## Documentation and demos
-
-The official documentation is hosted on [Read the Docs](https://docs.godotengine.org).
-It is maintained by the Godot community in its own [GitHub repository](https://github.com/godotengine/godot-docs).
-
-The [class reference](https://docs.godotengine.org/en/latest/classes/)
-is also accessible from the Godot editor.
-
-We also maintain official demos in their own [GitHub repository](https://github.com/godotengine/godot-demo-projects)
-as well as the [Asset Store](https://store.godotengine.org/).
-
-There are also a number of other
-[learning resources](https://docs.godotengine.org/en/latest/community/tutorials.html)
-provided by the community, such as text and video tutorials, demos, etc.
-Consult the [community channels](https://godotengine.org/community)
-for more information.
-
-[![Code Triagers Badge](https://www.codetriage.com/godotengine/godot/badges/users.svg)](https://www.codetriage.com/godotengine/godot)
-[![Translate on Weblate](https://hosted.weblate.org/widgets/godot-engine/-/godot/svg-badge.svg)](https://hosted.weblate.org/engage/godot-engine/?utm_source=widget)
+Unfortunately, the Godot team does not seem to welcome code that was principally coded with AI assistance; they have chosen not to integrate these optimizations in [Proposal 127063](https://github.com/godotengine/godot/pull/127063), so I'll be maintaining the fork here for other big game projects that might benefit from these gains of performance. 
