@@ -46,14 +46,19 @@
 #include "core/io/zip_io.h"
 #include "core/math/random_pcg.h"
 #include "core/object/class_db.h"
+#include "core/object/worker_thread_pool.h"
 #include "core/os/os.h"
 #include "core/os/shared_object.h"
+#include "core/string/string_builder.h"
 #include "core/string/translation.h"
 #include "core/version.h"
 #include "editor/editor_node.h"
 #include "editor/editor_string_names.h"
 #include "editor/export/editor_export.h"
 #include "editor/export/editor_export_plugin.h"
+#ifdef RD_ENABLED
+#include "editor/export/shader_baker/shader_baker_export_plugin.h"
+#endif
 #include "editor/file_system/editor_file_system.h"
 #include "editor/file_system/editor_paths.h"
 #include "editor/script/script_editor_plugin.h"
@@ -63,6 +68,9 @@
 #include "scene/main/node.h"
 #include "scene/resources/packed_scene.h"
 #include "scene/resources/texture.h"
+
+static Error _save_batched_pack_file(const Ref<EditorExportPreset> &p_preset, void *p_userdata, const EditorExportPlatform::SaveFileInfo &p_info, const Vector<uint8_t> &p_data);
+static Error _save_batched_pack_file_from_disk(const Ref<EditorExportPreset> &p_preset, void *p_userdata, const EditorExportPlatform::SaveFileInfo &p_info, const String &p_disk_path);
 
 class EditorExportSaveProxy {
 	HashSet<String> saved_paths;
@@ -78,6 +86,17 @@ public:
 		}
 
 		return save_func(p_preset, p_userdata, p_info, p_data);
+	}
+
+	Error save_file_from_disk(const Ref<EditorExportPreset> &p_preset, void *p_userdata, const EditorExportPlatform::SaveFileInfo &p_info, const String &p_disk_path) {
+		if (tracking_saves) {
+			saved_paths.insert(p_info.path.simplify_path().trim_prefix("res://"));
+		}
+		if (save_func == _save_batched_pack_file) {
+			return _save_batched_pack_file_from_disk(p_preset, p_userdata, p_info, p_disk_path);
+		}
+
+		return save_func(p_preset, p_userdata, p_info, FileAccess::get_file_as_bytes(p_disk_path));
 	}
 
 	EditorExportSaveProxy(EditorExportPlatform::SaveFileFunction p_save_func, bool p_track_saves) :
@@ -422,6 +441,160 @@ Error EditorExportPlatform::_encrypt_and_store_data(Ref<FileAccess> p_fd, const 
 	if (fae.is_valid()) {
 		ftmp.unref();
 		fae.unref();
+	}
+	return OK;
+}
+
+namespace {
+
+struct DeferredPackFile {
+	String simplified_path;
+	CharString path_utf8;
+	String disk_source_path;
+	bool delta = false;
+	Vector<uint8_t> data;
+	uint8_t md5[16] = {};
+	bool md5_ready = false;
+};
+
+struct PackBatchPrepareTask {
+	DeferredPackFile *items = nullptr;
+
+	static void run_elem(void *p_userdata, uint32_t p_idx) {
+		static_cast<PackBatchPrepareTask *>(p_userdata)->process(p_idx);
+	}
+
+	void process(uint32_t p_idx) {
+		DeferredPackFile &item = items[p_idx];
+		if (!item.disk_source_path.is_empty()) {
+			item.data = FileAccess::get_file_as_bytes(item.disk_source_path);
+		}
+		if (!item.md5_ready) {
+			CryptoCore::md5(item.data.ptr(), item.data.size(), item.md5);
+			item.md5_ready = true;
+		}
+	}
+};
+
+static constexpr uint32_t PACK_IO_BATCH_SIZE = 128;
+
+Error _write_prepared_pack_entry(const Ref<EditorExportPreset> &p_preset, EditorExportPlatform::PackData *p_pd, const DeferredPackFile &p_item) {
+	EditorExportPlatform::SavedData sd;
+	sd.path_utf8 = p_item.path_utf8;
+	sd.ofs = p_pd->f->get_position();
+	sd.size = p_item.data.size();
+	sd.delta = p_item.delta;
+	RETURN_IF_ERROR(EditorExportPlatform::_encrypt_and_store_data(p_pd->f, p_preset, p_item.simplified_path, p_item.data, sd.encrypted));
+	ERR_FAIL_COND_V(p_pd->f->get_position() - sd.ofs < (uint64_t)p_item.data.size(), ERR_FILE_CANT_WRITE);
+
+	int pad = _get_pad(PCK_PADDING, p_pd->f->get_position());
+	for (int i = 0; i < pad; i++) {
+		p_pd->f->store_8(0);
+	}
+
+	sd.md5.resize(16);
+	if (p_item.md5_ready) {
+		memcpy(sd.md5.ptrw(), p_item.md5, 16);
+	} else {
+		unsigned char hash[16];
+		CryptoCore::md5(p_item.data.ptr(), p_item.data.size(), hash);
+		memcpy(sd.md5.ptrw(), hash, 16);
+	}
+
+	p_pd->file_ofs.push_back(sd);
+	return OK;
+}
+
+struct BatchPackContext {
+	EditorExportPlatform::PackData *pd = nullptr;
+	LocalVector<DeferredPackFile> batch;
+};
+
+Error _flush_batched_pack_files(const Ref<EditorExportPreset> &p_preset, BatchPackContext *p_ctx) {
+	const uint32_t count = p_ctx->batch.size();
+	if (count == 0) {
+		return OK;
+	}
+
+	PackBatchPrepareTask prepare_task;
+	prepare_task.items = p_ctx->batch.ptr();
+	if (count >= 4 && WorkerThreadPool::get_singleton() != nullptr) {
+		WorkerThreadPool::GroupID gid = WorkerThreadPool::get_singleton()->add_native_group_task(&PackBatchPrepareTask::run_elem, &prepare_task, count, -1, true, String("SavePackReadMD5"));
+		WorkerThreadPool::get_singleton()->wait_for_group_task_completion(gid);
+	} else {
+		for (uint32_t i = 0; i < count; i++) {
+			prepare_task.process(i);
+		}
+	}
+
+	for (uint32_t i = 0; i < count; i++) {
+		DeferredPackFile &item = p_ctx->batch[i];
+		Error err = _write_prepared_pack_entry(p_preset, p_ctx->pd, item);
+		item.data = Vector<uint8_t>();
+		if (err != OK) {
+			p_ctx->batch.clear();
+			return err;
+		}
+	}
+
+	p_ctx->batch.clear();
+	return OK;
+}
+
+Error _batched_pack_add_shared_object(const Ref<EditorExportPreset> &p_preset, void *p_userdata, const SharedObject &p_so) {
+	BatchPackContext *ctx = static_cast<BatchPackContext *>(p_userdata);
+	if (ctx->pd && ctx->pd->so_files) {
+		ctx->pd->so_files->push_back(p_so);
+	}
+	return OK;
+}
+
+} // namespace
+
+static Error _save_batched_pack_file(const Ref<EditorExportPreset> &p_preset, void *p_userdata, const EditorExportPlatform::SaveFileInfo &p_info, const Vector<uint8_t> &p_data) {
+	ERR_FAIL_COND_V_MSG(p_info.file_count < 1, ERR_PARAMETER_RANGE_ERROR, "Must select at least one file to export.");
+
+	BatchPackContext *ctx = static_cast<BatchPackContext *>(p_userdata);
+	const String simplified_path = EditorExportPlatform::simplify_path(p_info.path);
+
+	DeferredPackFile item;
+	item.simplified_path = simplified_path;
+	item.path_utf8 = simplified_path.trim_prefix("res://").utf8();
+	item.delta = p_info.delta;
+	item.data = p_data;
+	ctx->batch.push_back(std::move(item));
+
+	// TRANSLATORS: This is an editor progress label describing the storing of a file.
+	if (ctx->pd->ep->step(vformat(TTR("Storing File: %s"), p_info.path), 2 + p_info.file_index * 100 / p_info.file_count, false)) {
+		return ERR_SKIP;
+	}
+
+	if (ctx->batch.size() >= PACK_IO_BATCH_SIZE) {
+		return _flush_batched_pack_files(p_preset, ctx);
+	}
+	return OK;
+}
+
+static Error _save_batched_pack_file_from_disk(const Ref<EditorExportPreset> &p_preset, void *p_userdata, const EditorExportPlatform::SaveFileInfo &p_info, const String &p_disk_path) {
+	ERR_FAIL_COND_V_MSG(p_info.file_count < 1, ERR_PARAMETER_RANGE_ERROR, "Must select at least one file to export.");
+
+	BatchPackContext *ctx = static_cast<BatchPackContext *>(p_userdata);
+	const String simplified_path = EditorExportPlatform::simplify_path(p_info.path);
+
+	DeferredPackFile item;
+	item.simplified_path = simplified_path;
+	item.path_utf8 = simplified_path.trim_prefix("res://").utf8();
+	item.disk_source_path = p_disk_path;
+	item.delta = p_info.delta;
+	ctx->batch.push_back(std::move(item));
+
+	// TRANSLATORS: This is an editor progress label describing the storing of a file.
+	if (ctx->pd->ep->step(vformat(TTR("Storing File: %s"), p_info.path), 2 + p_info.file_index * 100 / p_info.file_count, false)) {
+		return ERR_SKIP;
+	}
+
+	if (ctx->batch.size() >= PACK_IO_BATCH_SIZE) {
+		return _flush_batched_pack_files(p_preset, ctx);
 	}
 	return OK;
 }
@@ -1009,50 +1182,365 @@ bool EditorExportPlatform::_export_customize_scene_resources(Node *p_root, Node 
 	return changed;
 }
 
+struct ExportScannedFileEntry {
+	String type;
+	ResourceUID::ID uid = ResourceUID::INVALID_ID;
+	uint64_t modified_time = 0;
+	uint64_t import_modified_time = 0;
+	Vector<String> deps;
+};
+
+struct ExportFileSystemIndex {
+	HashMap<String, ExportScannedFileEntry> files;
+	Vector<String> shaderinc_paths;
+
+	void _populate_dir(EditorFileSystemDirectory *p_dir) {
+		if (p_dir == nullptr) {
+			return;
+		}
+		for (int i = 0; i < p_dir->get_subdir_count(); i++) {
+			_populate_dir(p_dir->get_subdir(i));
+		}
+		const int file_count = p_dir->get_file_count();
+		for (int i = 0; i < file_count; i++) {
+			const String fp = p_dir->get_file_path(i);
+			ExportScannedFileEntry entry;
+			const StringName raw_type = p_dir->get_file_type(i);
+			if (raw_type != SNAME("TextFile") && raw_type != SNAME("OtherFile")) {
+				entry.type = String(raw_type);
+			}
+			entry.uid = p_dir->get_file_uid(i);
+			entry.modified_time = p_dir->get_file_modified_time(i);
+			entry.import_modified_time = p_dir->get_file_import_modified_time(i);
+			entry.deps = p_dir->get_file_deps(i);
+			files[fp] = entry;
+			if (fp.has_extension("gdshaderinc")) {
+				shaderinc_paths.push_back(fp);
+			}
+		}
+	}
+
+	void build() {
+		files.clear();
+		shaderinc_paths.clear();
+		if (EditorFileSystem::get_singleton() != nullptr && EditorFileSystem::get_singleton()->get_filesystem() != nullptr) {
+			_populate_dir(EditorFileSystem::get_singleton()->get_filesystem());
+			shaderinc_paths.sort();
+		}
+	}
+};
+
+static uint64_t _get_effective_source_modified_time(const String &p_path) {
+	uint64_t mod_time = FileAccess::get_modified_time(p_path);
+	const String import_path = p_path + ".import";
+	uint64_t import_mod_time = FileAccess::get_modified_time(import_path);
+	if (import_mod_time != 0 || FileAccess::exists(import_path)) {
+		mod_time = (mod_time ^ ((import_mod_time << 1) | (import_mod_time >> 63))) & 0x7fffffffffffffffULL;
+	} else {
+		mod_time &= 0x7fffffffffffffffULL;
+	}
+	return mod_time;
+}
+
+static String _compute_own_source_md5(const String &p_path) {
+	String md5 = FileAccess::get_md5(p_path);
+	const String import_path = p_path + ".import";
+	if (FileAccess::exists(import_path)) {
+		md5 += FileAccess::get_md5(import_path);
+	}
+	return md5;
+}
+
+class ExportDependencyHasher {
+	HashMap<String, Pair<uint64_t, String>> own_md5_cache;
+	HashMap<String, Pair<uint64_t, String>> session_stat_md5_cache;
+	HashMap<String, String> composite_md5_cache;
+	HashSet<String> existing_exported_files;
+	bool has_exported_dir_snapshot = false;
+	const ExportFileSystemIndex *fs_index = nullptr;
+	HashSet<String> active_stack;
+	String global_shaderinc_md5;
+
+public:
+	void set_filesystem_index(const ExportFileSystemIndex *p_fs_index) {
+		fs_index = p_fs_index;
+	}
+
+	void load_exported_dir_snapshot(const String &p_export_base_path) {
+		existing_exported_files.clear();
+		has_exported_dir_snapshot = false;
+		Ref<DirAccess> exp_da = DirAccess::open(p_export_base_path);
+		if (exp_da.is_valid()) {
+			exp_da->list_dir_begin();
+			while (true) {
+				String fname = exp_da->get_next();
+				if (fname.is_empty()) {
+					break;
+				}
+				if (!exp_da->current_is_dir()) {
+					existing_exported_files.insert(p_export_base_path.path_join(fname));
+				}
+			}
+			exp_da->list_dir_end();
+			has_exported_dir_snapshot = true;
+		}
+	}
+
+	bool exported_file_exists(const String &p_saved_path) const {
+		if (p_saved_path.is_empty()) {
+			return true;
+		}
+		if (has_exported_dir_snapshot) {
+			return existing_exported_files.has(p_saved_path);
+		}
+		return FileAccess::exists(p_saved_path);
+	}
+
+	void register_exported_file(const String &p_saved_path) {
+		if (!p_saved_path.is_empty() && has_exported_dir_snapshot) {
+			existing_exported_files.insert(p_saved_path);
+		}
+	}
+
+	void register_precomputed_own_md5(const String &p_path, uint64_t p_mod_time, const String &p_own_md5) {
+		if (!p_own_md5.is_empty()) {
+			Pair<uint64_t, String> val(p_mod_time, p_own_md5);
+			own_md5_cache[p_path] = val;
+			session_stat_md5_cache[p_path] = val;
+		}
+	}
+
+	template <typename TExportCacheMap>
+	void seed_from_export_cache(const TExportCacheMap &p_export_cache) {
+		own_md5_cache.reserve(p_export_cache.size() + 1024);
+		session_stat_md5_cache.reserve(p_export_cache.size() + 1024);
+		composite_md5_cache.reserve(p_export_cache.size() + 1024);
+		for (const auto &E : p_export_cache) {
+			if (!E.value.source_md5.is_empty()) {
+				own_md5_cache[E.key] = Pair<uint64_t, String>(E.value.source_modified_time, E.value.source_md5);
+			}
+		}
+	}
+
+	void finalize_global_shaderinc_digest() {
+		StringBuilder sb;
+		if (fs_index != nullptr) {
+			for (int i = 0; i < fs_index->shaderinc_paths.size(); i++) {
+				const String &inc_path = fs_index->shaderinc_paths[i];
+				sb.append(inc_path);
+				sb.append("=");
+				sb.append(get_own_md5(inc_path));
+				sb.append(";");
+			}
+		}
+		global_shaderinc_md5 = sb.as_string().md5_text();
+	}
+
+	String get_own_md5(const String &p_path, uint64_t *r_mod_time = nullptr) {
+		const Pair<uint64_t, String> *pre = session_stat_md5_cache.getptr(p_path);
+		if (pre != nullptr) {
+			if (r_mod_time != nullptr) {
+				*r_mod_time = pre->first;
+			}
+			return pre->second;
+		}
+		const uint64_t cur_mt = _get_effective_source_modified_time(p_path);
+		if (r_mod_time != nullptr) {
+			*r_mod_time = cur_mt;
+		}
+		const Pair<uint64_t, String> *cached = own_md5_cache.getptr(p_path);
+		if (cached != nullptr && cached->first == cur_mt && !cached->second.is_empty()) {
+			session_stat_md5_cache[p_path] = *cached;
+			return cached->second;
+		}
+		String computed = _compute_own_source_md5(p_path);
+		Pair<uint64_t, String> entry(cur_mt, computed);
+		own_md5_cache[p_path] = entry;
+		session_stat_md5_cache[p_path] = entry;
+		return computed;
+	}
+
+	String get_composite_md5(const String &p_path) {
+		const String *cached = composite_md5_cache.getptr(p_path);
+		if (cached != nullptr) {
+			return *cached;
+		}
+
+		StringBuilder sb;
+		sb.append(get_own_md5(p_path));
+		if (p_path.has_extension("gdshader") || p_path.has_extension("gdshaderinc")) {
+			sb.append("::inc:");
+			sb.append(global_shaderinc_md5);
+		}
+
+		if (!active_stack.has(p_path)) {
+			Vector<String> deps;
+			if (fs_index != nullptr) {
+				const ExportScannedFileEntry *scanned = fs_index->files.getptr(p_path);
+				if (scanned != nullptr) {
+					deps = scanned->deps;
+				}
+			} else if (EditorFileSystem::get_singleton() != nullptr) {
+				int file_idx = -1;
+				EditorFileSystemDirectory *efsd = EditorFileSystem::get_singleton()->find_file(p_path, &file_idx);
+				if (efsd != nullptr && file_idx >= 0) {
+					deps = efsd->get_file_deps(file_idx);
+				}
+			}
+			if (!deps.is_empty()) {
+				deps.sort();
+				active_stack.insert(p_path);
+				for (int i = 0; i < deps.size(); i++) {
+					const String &dep = deps[i];
+					if (dep == p_path || active_stack.has(dep)) {
+						continue;
+					}
+					const bool dep_exists = (fs_index != nullptr && fs_index->files.has(dep)) || FileAccess::exists(dep);
+					if (dep_exists) {
+						sb.append("::dep:");
+						sb.append(dep);
+						sb.append("=");
+						sb.append(get_composite_md5(dep));
+					}
+				}
+				active_stack.erase(p_path);
+			}
+		}
+
+		String result = sb.as_string().md5_text();
+		composite_md5_cache[p_path] = result;
+		return result;
+	}
+};
+
+static ExportDependencyHasher *_active_export_dep_hasher = nullptr;
+
+struct ActiveExportDepHasherScope {
+	ExportDependencyHasher *prev = nullptr;
+	explicit ActiveExportDepHasherScope(ExportDependencyHasher *p_current) {
+		prev = _active_export_dep_hasher;
+		_active_export_dep_hasher = p_current;
+	}
+	~ActiveExportDepHasherScope() {
+		_active_export_dep_hasher = prev;
+	}
+};
+
+#ifdef RD_ENABLED
+static void _collect_active_shader_bakers(const LocalVector<Ref<EditorExportPlugin>> &p_res_plugins, const LocalVector<Ref<EditorExportPlugin>> &p_scene_plugins, LocalVector<ShaderBakerExportPlugin *> &r_bakers) {
+	for (const Ref<EditorExportPlugin> &plugin : p_res_plugins) {
+		ShaderBakerExportPlugin *sb = Object::cast_to<ShaderBakerExportPlugin>(plugin.ptr());
+		if (sb != nullptr && !r_bakers.has(sb)) {
+			r_bakers.push_back(sb);
+		}
+	}
+	for (const Ref<EditorExportPlugin> &plugin : p_scene_plugins) {
+		ShaderBakerExportPlugin *sb = Object::cast_to<ShaderBakerExportPlugin>(plugin.ptr());
+		if (sb != nullptr && !r_bakers.has(sb)) {
+			r_bakers.push_back(sb);
+		}
+	}
+}
+
+struct ShaderBakerCustomizeScope {
+	LocalVector<ShaderBakerExportPlugin *> bakers;
+	String path;
+	String dep_md5;
+	bool committed = false;
+
+	ShaderBakerCustomizeScope(const LocalVector<ShaderBakerExportPlugin *> &p_bakers, const String &p_path, const String &p_dep_md5) :
+			bakers(p_bakers), path(p_path), dep_md5(p_dep_md5) {
+		for (ShaderBakerExportPlugin *sb : bakers) {
+			sb->begin_customize_resource_path(path);
+		}
+	}
+
+	~ShaderBakerCustomizeScope() {
+		for (ShaderBakerExportPlugin *sb : bakers) {
+			sb->end_customize_resource_path(path, dep_md5, committed);
+		}
+	}
+};
+#endif
+
 String EditorExportPlatform::_export_customize(const String &p_path, LocalVector<Ref<EditorExportPlugin>> &customize_resources_plugins, LocalVector<Ref<EditorExportPlugin>> &customize_scenes_plugins, HashMap<String, FileExportCache> &export_cache, const String &export_base_path, bool p_force_save) {
 	if (!p_force_save && customize_resources_plugins.is_empty() && customize_scenes_plugins.is_empty()) {
 		return p_path; // do none
 	}
 
+	uint64_t mod_time = 0;
+	String own_md5;
+	String dep_md5;
+	if (_active_export_dep_hasher != nullptr) {
+		own_md5 = _active_export_dep_hasher->get_own_md5(p_path, &mod_time);
+		dep_md5 = _active_export_dep_hasher->get_composite_md5(p_path);
+	} else {
+		mod_time = _get_effective_source_modified_time(p_path);
+	}
+
+#ifdef RD_ENABLED
+	LocalVector<ShaderBakerExportPlugin *> shader_bakers;
+	_collect_active_shader_bakers(customize_resources_plugins, customize_scenes_plugins, shader_bakers);
+#endif
+
 	// Check if a cache exists
 	if (export_cache.has(p_path)) {
 		FileExportCache &fec = export_cache[p_path];
 
-		if (fec.saved_path.is_empty() || FileAccess::exists(fec.saved_path)) {
-			// Destination file exists (was not erased) or not needed
-
-			uint64_t mod_time = FileAccess::get_modified_time(p_path);
+		const bool saved_exists = fec.saved_path.is_empty() || (_active_export_dep_hasher != nullptr ? _active_export_dep_hasher->exported_file_exists(fec.saved_path) : FileAccess::exists(fec.saved_path));
+		const bool dest_ok = saved_exists && (!p_force_save || !fec.saved_path.is_empty());
+		if (dest_ok) {
+			bool source_ok = false;
 			if (fec.source_modified_time == mod_time) {
-				// Cached (modified time matches).
-				fec.used = true;
-				return fec.saved_path.is_empty() ? p_path : fec.saved_path;
+				source_ok = true;
+			} else {
+				if (own_md5.is_empty()) {
+					own_md5 = _compute_own_source_md5(p_path);
+				}
+				if (fec.source_md5 == own_md5) {
+					fec.source_modified_time = mod_time;
+					source_ok = true;
+				}
 			}
 
-			String md5 = FileAccess::get_md5(p_path);
-			if (FileAccess::exists(p_path + ".import")) {
-				// Also consider the import file in the string
-				md5 += FileAccess::get_md5(p_path + ".import");
-			}
-			if (fec.source_md5 == md5) {
-				// Cached (md5 matches).
-				fec.source_modified_time = mod_time;
-				fec.used = true;
-				return fec.saved_path.is_empty() ? p_path : fec.saved_path;
+			if (source_ok) {
+				bool plugins_ok = true;
+#ifdef RD_ENABLED
+				if (!shader_bakers.is_empty()) {
+					if (dep_md5.is_empty()) {
+						dep_md5 = own_md5.is_empty() ? fec.source_md5 : own_md5;
+					}
+					for (ShaderBakerExportPlugin *sb : shader_bakers) {
+						if (!sb->try_reuse_cached_resource(p_path, dep_md5)) {
+							plugins_ok = false;
+							break;
+						}
+					}
+				}
+#endif
+				if (plugins_ok) {
+					fec.used = true;
+					return fec.saved_path.is_empty() ? p_path : fec.saved_path;
+				}
 			}
 		}
 	}
 
-	FileExportCache fec;
-	fec.used = true;
-	fec.source_modified_time = FileAccess::get_modified_time(p_path);
-
-	String md5 = FileAccess::get_md5(p_path);
-	if (FileAccess::exists(p_path + ".import")) {
-		// Also consider the import file in the string
-		md5 += FileAccess::get_md5(p_path + ".import");
+	if (own_md5.is_empty()) {
+		own_md5 = _compute_own_source_md5(p_path);
+	}
+	if (dep_md5.is_empty()) {
+		dep_md5 = own_md5;
 	}
 
-	fec.source_md5 = md5;
+	FileExportCache fec;
+	fec.used = true;
+	fec.source_modified_time = mod_time;
+	fec.source_md5 = own_md5;
+
+#ifdef RD_ENABLED
+	ShaderBakerCustomizeScope shader_baker_scope(shader_bakers, p_path, dep_md5);
+#endif
 
 	// Check if it should convert
 
@@ -1129,8 +1617,14 @@ String EditorExportPlatform::_export_customize(const String &p_path, LocalVector
 	}
 
 	fec.saved_path = save_path;
+	if (_active_export_dep_hasher != nullptr && !save_path.is_empty()) {
+		_active_export_dep_hasher->register_exported_file(save_path);
+	}
 
 	export_cache[p_path] = fec;
+#ifdef RD_ENABLED
+	shader_baker_scope.committed = true;
+#endif
 
 	return save_path.is_empty() ? p_path : save_path;
 }
@@ -1365,6 +1859,12 @@ Error EditorExportPlatform::export_project_files(const Ref<EditorExportPreset> &
 		}
 	};
 
+	struct SortExtraFileByPath {
+		bool operator()(const EditorExportPlugin::ExtraFile &p_left, const EditorExportPlugin::ExtraFile &p_right) const {
+			return p_left.path < p_right.path;
+		}
+	};
+
 	auto add_shared_objects_and_extra_files_from_export_plugins = [&]() {
 		for (int i = 0; i < export_plugins.size(); i++) {
 			if (p_so_func) {
@@ -1375,13 +1875,15 @@ Error EditorExportPlatform::export_project_files(const Ref<EditorExportPreset> &
 					}
 				}
 			}
-			for (int j = 0; j < export_plugins[i]->extra_files.size(); j++) {
+			Vector<EditorExportPlugin::ExtraFile> sorted_extra_files = export_plugins[i]->extra_files;
+			sorted_extra_files.sort_custom<SortExtraFileByPath>();
+			for (int j = 0; j < sorted_extra_files.size(); j++) {
 				EditorExportPlatform::SaveFileInfo save_info;
-				save_info.path = export_plugins[i]->extra_files[j].path;
+				save_info.path = sorted_extra_files[j].path;
 				save_info.source_path = save_info.path;
 				save_info.file_index = 0;
 				save_info.file_count = paths.size();
-				err = save_proxy.save_file(p_preset, p_udata, save_info, export_plugins[i]->extra_files[j].data);
+				err = save_proxy.save_file(p_preset, p_udata, save_info, sorted_extra_files[j].data);
 				if (err != OK) {
 					return err;
 				}
@@ -1401,6 +1903,7 @@ Error EditorExportPlatform::export_project_files(const Ref<EditorExportPreset> &
 	for (const String &feature : features) {
 		features_psa.push_back(feature);
 	}
+	features_psa.sort();
 
 	// Check if custom processing is needed
 	uint32_t custom_resources_hash = HASH_MURMUR3_SEED;
@@ -1467,30 +1970,238 @@ Error EditorExportPlatform::export_project_files(const Ref<EditorExportPreset> &
 		export_plugins.write[i]->set_export_base_path(export_base_path);
 	}
 
+	const bool needs_customize_cache = (convert_text_to_binary || !customize_resources_plugins.is_empty() || !customize_scenes_plugins.is_empty());
+
+	ExportFileSystemIndex fs_index;
+	fs_index.build();
+
+	ExportDependencyHasher export_dep_hasher;
+	export_dep_hasher.set_filesystem_index(&fs_index);
+	if (needs_customize_cache) {
+		export_dep_hasher.load_exported_dir_snapshot(export_base_path);
+		export_dep_hasher.seed_from_export_cache(export_cache);
+	}
+	ActiveExportDepHasherScope active_dep_hasher_scope(needs_customize_cache ? &export_dep_hasher : nullptr);
+
+	Vector<String> sorted_paths;
+	sorted_paths.reserve(paths.size());
+	for (const String &path : paths) {
+		sorted_paths.push_back(path);
+	}
+	sorted_paths.sort();
+
+	struct ExportPrecomputedFile {
+		String type;
+		String importer_type;
+		String cached_saved_path;
+		bool has_import_file = false;
+		bool import_parse_error = false;
+		bool needs_main_thread_type = false;
+		uint64_t effective_mod_time = 0;
+		String own_md5;
+		Ref<ConfigFile> import_config;
+		Vector<String> uncustomized_remap_paths;
+		Vector<uint8_t> uncustomized_import_bytes;
+		Vector<uint8_t> customized_import_bytes;
+	};
+
+	struct ExportPrecomputeTask {
+		const Vector<String> *sorted_paths = nullptr;
+		const ExportFileSystemIndex *fs_index = nullptr;
+		const HashMap<String, EditorExportPlatform::FileExportCache> *export_cache = nullptr;
+		const ExportDependencyHasher *dep_hasher = nullptr;
+		const HashSet<String> *features = nullptr;
+		bool needs_customize_cache = false;
+		ExportPrecomputedFile *outputs = nullptr;
+
+		static void run_elem(void *p_userdata, uint32_t p_idx) {
+			static_cast<ExportPrecomputeTask *>(p_userdata)->process(p_idx);
+		}
+
+		void process(uint32_t p_idx) {
+			const String &path = (*sorted_paths)[p_idx];
+			ExportPrecomputedFile &out = outputs[p_idx];
+			const ExportScannedFileEntry *scanned = fs_index->files.getptr(path);
+			const EditorExportPlatform::FileExportCache *fec = export_cache->getptr(path);
+
+			const String import_path = path + ".import";
+			const uint64_t src_mt = FileAccess::get_modified_time(path);
+			const uint64_t imp_mt = FileAccess::get_modified_time(import_path);
+			bool has_import = (imp_mt != 0);
+			if (!has_import && (scanned == nullptr || scanned->import_modified_time != 0)) {
+				has_import = FileAccess::exists(import_path);
+			}
+
+			uint64_t eff_mt = src_mt;
+			if (has_import) {
+				eff_mt = (eff_mt ^ ((imp_mt << 1) | (imp_mt >> 63))) & 0x7fffffffffffffffULL;
+			} else {
+				eff_mt &= 0x7fffffffffffffffULL;
+			}
+			out.has_import_file = has_import;
+			out.effective_mod_time = eff_mt;
+
+			if (needs_customize_cache) {
+				if (fec != nullptr && fec->source_modified_time == eff_mt && !fec->source_md5.is_empty()) {
+					out.own_md5 = fec->source_md5;
+				} else {
+					String md5 = FileAccess::get_md5(path);
+					if (has_import) {
+						md5 += FileAccess::get_md5(import_path);
+					}
+					out.own_md5 = md5;
+				}
+			}
+
+			if (has_import) {
+				Ref<ConfigFile> cfg;
+				cfg.instantiate();
+				if (cfg->load(import_path) != OK) {
+					out.import_parse_error = true;
+					return;
+				}
+				out.importer_type = cfg->get_value("remap", "importer", String());
+				if (scanned != nullptr && !scanned->type.is_empty()) {
+					out.type = scanned->type;
+				} else if (cfg->has_section_key("remap", "type")) {
+					out.type = ClassDB::get_compatibility_remapped_class(cfg->get_value("remap", "type", String()));
+				}
+
+				if (out.importer_type != "skip" && out.importer_type != "keep") {
+					const bool expects_customized = (fec != nullptr && !fec->saved_path.is_empty() && dep_hasher->exported_file_exists(fec->saved_path));
+					if (expects_customized) {
+						const String saved_type = ResourceLoader::get_resource_type(fec->saved_path);
+						if (!saved_type.is_empty()) {
+							Ref<ConfigFile> cust_cfg;
+							cust_cfg.instantiate();
+							Vector<String> sections = cfg->get_sections();
+							for (const String &sec : sections) {
+								if (sec == "deps" || sec == "params") {
+									continue;
+								}
+								Vector<String> sec_keys = cfg->get_section_keys(sec);
+								for (const String &k : sec_keys) {
+									if (sec == "remap" && k.begins_with("path")) {
+										continue;
+									}
+									cust_cfg->set_value(sec, k, cfg->get_value(sec, k));
+								}
+							}
+							cust_cfg->set_value("remap", "type", saved_type);
+							cust_cfg->set_value("remap", "path", fec->saved_path);
+							String import_text = cust_cfg->encode_to_text();
+							CharString cs = import_text.utf8();
+							out.customized_import_bytes.resize(cs.size());
+							memcpy(out.customized_import_bytes.ptrw(), cs.ptr(), out.customized_import_bytes.size());
+							out.cached_saved_path = fec->saved_path;
+						}
+					} else if (cfg->has_section("remap")) {
+						Vector<String> remaps = cfg->get_section_keys("remap");
+						HashSet<String> remap_features;
+						for (const String &F : remaps) {
+							String feature = F.get_slicec('.', 1);
+							if (features->has(feature)) {
+								remap_features.insert(feature);
+							}
+						}
+						if (remap_features.size() <= 1) {
+							Ref<ConfigFile> uncust_cfg;
+							uncust_cfg.instantiate();
+							Vector<String> sections = cfg->get_sections();
+							for (const String &sec : sections) {
+								if (sec == "deps" || sec == "params") {
+									continue;
+								}
+								Vector<String> sec_keys = cfg->get_section_keys(sec);
+								for (const String &k : sec_keys) {
+									if (sec == "remap" && k.begins_with("path.")) {
+										String feature = k.get_slicec('.', 1);
+										if (!remap_features.has(feature)) {
+											continue;
+										}
+									}
+									uncust_cfg->set_value(sec, k, cfg->get_value(sec, k));
+								}
+							}
+							for (const String &F : remaps) {
+								if (F == "path") {
+									out.uncustomized_remap_paths.push_back(cfg->get_value("remap", F));
+								} else if (F.begins_with("path.")) {
+									String feature = F.get_slicec('.', 1);
+									if (remap_features.has(feature)) {
+										out.uncustomized_remap_paths.push_back(cfg->get_value("remap", F));
+									}
+								}
+							}
+							String import_text = uncust_cfg->encode_to_text();
+							CharString cs = import_text.utf8();
+							out.uncustomized_import_bytes.resize(cs.size());
+							memcpy(out.uncustomized_import_bytes.ptrw(), cs.ptr(), out.uncustomized_import_bytes.size());
+						}
+					}
+				}
+				out.import_config = cfg;
+			} else {
+				if (scanned != nullptr) {
+					out.type = scanned->type;
+				} else {
+					out.needs_main_thread_type = true;
+				}
+			}
+		}
+	};
+
+	LocalVector<ExportPrecomputedFile> precomputed;
+	precomputed.resize(sorted_paths.size());
+	if (!sorted_paths.is_empty()) {
+		ExportPrecomputeTask pre_task;
+		pre_task.sorted_paths = &sorted_paths;
+		pre_task.fs_index = &fs_index;
+		pre_task.export_cache = &export_cache;
+		pre_task.dep_hasher = &export_dep_hasher;
+		pre_task.features = &features;
+		pre_task.needs_customize_cache = needs_customize_cache;
+		pre_task.outputs = precomputed.ptr();
+		if (sorted_paths.size() >= 8 && WorkerThreadPool::get_singleton() != nullptr) {
+			WorkerThreadPool::GroupID gid = WorkerThreadPool::get_singleton()->add_native_group_task(&ExportPrecomputeTask::run_elem, &pre_task, sorted_paths.size(), -1, true, String("ExportPrecomputeFiles"));
+			WorkerThreadPool::get_singleton()->wait_for_group_task_completion(gid);
+		} else {
+			for (int i = 0; i < sorted_paths.size(); i++) {
+				pre_task.process((uint32_t)i);
+			}
+		}
+	}
+
+	if (needs_customize_cache) {
+		for (int i = 0; i < sorted_paths.size(); i++) {
+			export_dep_hasher.register_precomputed_own_md5(sorted_paths[i], precomputed[i].effective_mod_time, precomputed[i].own_md5);
+		}
+		export_dep_hasher.finalize_global_shaderinc_digest();
+	}
+
 	EditorExportPlatform::SaveFileInfo save_info;
-	save_info.file_count = paths.size();
+	save_info.file_count = sorted_paths.size();
 	// We initialize index to -1 to allow us to increment the index at the beginning of the loop instead.
 	save_info.file_index = save_info.file_count > 0 ? -1 : 0;
 
-	for (const String &path : paths) {
+	for (int path_idx = 0; path_idx < sorted_paths.size(); path_idx++) {
+		const String &path = sorted_paths[path_idx];
+		ExportPrecomputedFile &pre = precomputed[path_idx];
 		save_info.source_path = path;
 		save_info.file_index++;
 
-		String type = ResourceLoader::get_resource_type(path);
-
-		bool has_import_file = FileAccess::exists(path + ".import");
-		Ref<ConfigFile> config;
+		if (pre.needs_main_thread_type) {
+			pre.type = ResourceLoader::get_resource_type(path);
+		}
+		const String &type = pre.type;
+		const bool has_import_file = pre.has_import_file;
+		Ref<ConfigFile> config = pre.import_config;
 		if (has_import_file) {
-			config.instantiate();
-			err = config->load(path + ".import");
-			if (err != OK) {
+			if (pre.import_parse_error || config.is_null()) {
 				ERR_PRINT("Could not parse: '" + path + "', not exported.");
 				continue;
 			}
-
-			String importer_type = config->get_value("remap", "importer");
-
-			if (importer_type == "skip") {
+			if (pre.importer_type == "skip") {
 				// Skip file.
 				continue;
 			}
@@ -1536,17 +2247,19 @@ Error EditorExportPlatform::export_project_files(const Ref<EditorExportPreset> &
 			}
 		}
 		if (!do_export) {
+			pre.import_config.unref();
+			pre.uncustomized_import_bytes = Vector<uint8_t>();
+			pre.customized_import_bytes = Vector<uint8_t>();
 			continue;
 		}
 
 		save_info.source_path = path; // Set it again, in case a plugin extra file changed it.
 
 		if (has_import_file) {
-			String importer_type = config->get_value("remap", "importer");
-
-			if (importer_type == "keep") {
+			if (pre.importer_type == "keep") {
 				save_info.path = path;
-				err = save_proxy.save_file(p_preset, p_udata, save_info, FileAccess::get_file_as_bytes(path));
+				err = save_proxy.save_file_from_disk(p_preset, p_udata, save_info, path);
+				pre.import_config.unref();
 				if (err != OK) {
 					return err;
 				}
@@ -1559,105 +2272,126 @@ Error EditorExportPlatform::export_project_files(const Ref<EditorExportPreset> &
 
 			if (export_path != path) {
 				// It was actually customized.
-				// Since the original file is likely not recognized, just use the import system.
+				if (export_path == pre.cached_saved_path && !pre.customized_import_bytes.is_empty()) {
+					save_info.path = path + ".import";
+					err = save_proxy.save_file(p_preset, p_udata, save_info, pre.customized_import_bytes);
+				} else {
+					config->set_value("remap", "type", ResourceLoader::get_resource_type(export_path));
 
-				config->set_value("remap", "type", ResourceLoader::get_resource_type(export_path));
-
-				// Erase all Paths.
-				Vector<String> keys = config->get_section_keys("remap");
-				for (const String &K : keys) {
-					if (K.begins_with("path")) {
-						config->erase_section_key("remap", K);
+					// Erase all Paths.
+					Vector<String> keys = config->get_section_keys("remap");
+					for (const String &K : keys) {
+						if (K.begins_with("path")) {
+							config->erase_section_key("remap", K);
+						}
 					}
-				}
-				// Set actual converted path.
-				config->set_value("remap", "path", export_path);
+					// Set actual converted path.
+					config->set_value("remap", "path", export_path);
 
-				// Erase useless sections.
-				if (config->has_section("deps")) {
-					config->erase_section("deps");
-				}
-				if (config->has_section("params")) {
-					config->erase_section("params");
-				}
+					// Erase useless sections.
+					if (config->has_section("deps")) {
+						config->erase_section("deps");
+					}
+					if (config->has_section("params")) {
+						config->erase_section("params");
+					}
 
-				String import_text = config->encode_to_text();
-				CharString cs = import_text.utf8();
-				Vector<uint8_t> sarr;
-				sarr.resize(cs.size());
-				memcpy(sarr.ptrw(), cs.ptr(), sarr.size());
+					String import_text = config->encode_to_text();
+					CharString cs = import_text.utf8();
+					Vector<uint8_t> sarr;
+					sarr.resize(cs.size());
+					memcpy(sarr.ptrw(), cs.ptr(), sarr.size());
 
-				save_info.path = path + ".import";
-				err = save_proxy.save_file(p_preset, p_udata, save_info, sarr);
+					save_info.path = path + ".import";
+					err = save_proxy.save_file(p_preset, p_udata, save_info, sarr);
+				}
 				if (err != OK) {
 					return err;
 				}
 				// Now actual remapped file:
 				save_info.path = export_path;
-				err = save_proxy.save_file(p_preset, p_udata, save_info, FileAccess::get_file_as_bytes(export_path));
+				err = save_proxy.save_file_from_disk(p_preset, p_udata, save_info, export_path);
 				if (err != OK) {
 					return err;
 				}
 			} else {
 				// File is imported and not customized, replace by what it imports.
-				Vector<String> remaps = config->get_section_keys("remap");
-				HashSet<String> remap_features;
-
-				for (const String &F : remaps) {
-					String remap = F;
-					String feature = remap.get_slicec('.', 1);
-					if (features.has(feature)) {
-						remap_features.insert(feature);
-					}
-				}
-
-				if (remap_features.size() > 1) {
-					resolve_platform_feature_priorities(p_preset, remap_features);
-				}
-
-				err = OK;
-
-				for (const String &F : remaps) {
-					String remap = F;
-					if (remap == "path") {
-						save_info.path = config->get_value("remap", remap);
-						err = save_proxy.save_file(p_preset, p_udata, save_info, FileAccess::get_file_as_bytes(save_info.path));
-					} else if (remap.begins_with("path.")) {
-						String feature = remap.get_slicec('.', 1);
-
-						if (remap_features.has(feature)) {
-							save_info.path = config->get_value("remap", remap);
-							err = save_proxy.save_file(p_preset, p_udata, save_info, FileAccess::get_file_as_bytes(save_info.path));
-						} else {
-							// Remove paths if feature not enabled.
-							config->erase_section_key("remap", remap);
+				if (!pre.uncustomized_import_bytes.is_empty()) {
+					for (int r = 0; r < pre.uncustomized_remap_paths.size(); r++) {
+						save_info.path = pre.uncustomized_remap_paths[r];
+						err = save_proxy.save_file_from_disk(p_preset, p_udata, save_info, save_info.path);
+						if (err != OK) {
+							return err;
 						}
 					}
-				}
+					save_info.path = path + ".import";
+					err = save_proxy.save_file(p_preset, p_udata, save_info, pre.uncustomized_import_bytes);
+					if (err != OK) {
+						return err;
+					}
+				} else {
+					Vector<String> remaps = config->get_section_keys("remap");
+					HashSet<String> remap_features;
 
-				if (err != OK) {
-					return err;
-				}
+					for (const String &F : remaps) {
+						String remap = F;
+						String feature = remap.get_slicec('.', 1);
+						if (features.has(feature)) {
+							remap_features.insert(feature);
+						}
+					}
 
-				// Erase useless sections.
-				if (config->has_section("deps")) {
-					config->erase_section("deps");
-				}
-				if (config->has_section("params")) {
-					config->erase_section("params");
-				}
+					if (remap_features.size() > 1) {
+						resolve_platform_feature_priorities(p_preset, remap_features);
+					}
 
-				String import_text = config->encode_to_text();
-				CharString cs = import_text.utf8();
-				Vector<uint8_t> sarr;
-				sarr.resize(cs.size());
-				memcpy(sarr.ptrw(), cs.ptr(), sarr.size());
+					err = OK;
 
-				save_info.path = path + ".import";
-				err = save_proxy.save_file(p_preset, p_udata, save_info, sarr);
+					for (const String &F : remaps) {
+						String remap = F;
+						if (remap == "path") {
+							save_info.path = config->get_value("remap", remap);
+							err = save_proxy.save_file_from_disk(p_preset, p_udata, save_info, save_info.path);
+						} else if (remap.begins_with("path.")) {
+							String feature = remap.get_slicec('.', 1);
 
-				if (err != OK) {
-					return err;
+							if (remap_features.has(feature)) {
+								save_info.path = config->get_value("remap", remap);
+								err = save_proxy.save_file_from_disk(p_preset, p_udata, save_info, save_info.path);
+							} else {
+								// Remove paths if feature not enabled.
+								config->erase_section_key("remap", remap);
+							}
+						}
+						if (err != OK) {
+							break;
+						}
+					}
+
+					if (err != OK) {
+						return err;
+					}
+
+					// Erase useless sections.
+					if (config->has_section("deps")) {
+						config->erase_section("deps");
+					}
+					if (config->has_section("params")) {
+						config->erase_section("params");
+					}
+
+					String import_text = config->encode_to_text();
+					CharString cs = import_text.utf8();
+					Vector<uint8_t> sarr;
+					sarr.resize(cs.size());
+					memcpy(sarr.ptrw(), cs.ptr(), sarr.size());
+
+					save_info.path = path + ".import";
+					err = save_proxy.save_file(p_preset, p_udata, save_info, sarr);
+
+					if (err != OK) {
+						return err;
+					}
 				}
 			}
 
@@ -1680,11 +2414,15 @@ Error EditorExportPlatform::export_project_files(const Ref<EditorExportPreset> &
 			}
 
 			save_info.path = export_path;
-			err = save_proxy.save_file(p_preset, p_udata, save_info, FileAccess::get_file_as_bytes(export_path));
+			err = save_proxy.save_file_from_disk(p_preset, p_udata, save_info, export_path);
 			if (err != OK) {
 				return err;
 			}
 		}
+
+		pre.import_config.unref();
+		pre.uncustomized_import_bytes = Vector<uint8_t>();
+		pre.customized_import_bytes = Vector<uint8_t>();
 	}
 
 	if (convert_text_to_binary || !customize_resources_plugins.is_empty() || !customize_scenes_plugins.is_empty()) {
@@ -1694,11 +2432,18 @@ Error EditorExportPlatform::export_project_files(const Ref<EditorExportPreset> &
 		Ref<FileAccess> f = FileAccess::open(fcache, FileAccess::WRITE);
 
 		if (f.is_valid()) {
+			Vector<String> sorted_cache_keys;
+			sorted_cache_keys.reserve(export_cache.size());
 			for (const KeyValue<String, FileExportCache> &E : export_cache) {
 				if (E.value.used) { // May be old, unused
-					String l = E.key + "::" + E.value.source_md5 + "::" + itos(E.value.source_modified_time) + "::" + E.value.saved_path;
-					f->store_line(l);
+					sorted_cache_keys.push_back(E.key);
 				}
+			}
+			sorted_cache_keys.sort();
+			for (const String &cache_key : sorted_cache_keys) {
+				const FileExportCache &fec = export_cache[cache_key];
+				String l = cache_key + "::" + fec.source_md5 + "::" + itos(fec.source_modified_time) + "::" + fec.saved_path;
+				f->store_line(l);
 			}
 		} else {
 			ERR_PRINT("Error opening export file cache: " + fcache);
@@ -1793,10 +2538,16 @@ Error EditorExportPlatform::export_project_files(const Ref<EditorExportPreset> &
 	}
 
 	Dictionary int_export = get_internal_export_files(p_preset, p_debug);
+	Vector<String> sorted_int_keys;
+	sorted_int_keys.reserve(int_export.size());
 	for (const KeyValue<Variant, Variant> &int_export_kv : int_export) {
-		save_info.path = int_export_kv.key;
+		sorted_int_keys.push_back(int_export_kv.key);
+	}
+	sorted_int_keys.sort();
+	for (const String &int_key : sorted_int_keys) {
+		save_info.path = int_key;
 		save_info.source_path = save_info.path;
-		err = save_proxy.save_file(p_preset, p_udata, save_info, int_export_kv.value);
+		err = save_proxy.save_file(p_preset, p_udata, save_info, int_export[int_key]);
 		if (err != OK) {
 			return err;
 		}
@@ -1864,14 +2615,49 @@ EditorExportPlatform::FilteredCache EditorExportPlatform::_get_filtered_cache(co
 	global_class_list.reserve(class_by_path.size());
 	uid_entries.reserve(p_paths.size());
 
+	Vector<String> sorted_cache_paths;
+	sorted_cache_paths.reserve(p_paths.size());
 	for (const String &path : p_paths) {
+		sorted_cache_paths.push_back(path);
+	}
+	sorted_cache_paths.sort();
+
+	HashMap<String, ResourceUID::ID> uid_by_path;
+	if (EditorFileSystem::get_singleton() != nullptr && EditorFileSystem::get_singleton()->get_filesystem() != nullptr) {
+		uid_by_path.reserve(p_paths.size() + 1024);
+		LocalVector<EditorFileSystemDirectory *> dir_stack;
+		dir_stack.push_back(EditorFileSystem::get_singleton()->get_filesystem());
+		while (!dir_stack.is_empty()) {
+			EditorFileSystemDirectory *cur_dir = dir_stack[dir_stack.size() - 1];
+			dir_stack.remove_at(dir_stack.size() - 1);
+			for (int i = 0; i < cur_dir->get_subdir_count(); i++) {
+				dir_stack.push_back(cur_dir->get_subdir(i));
+			}
+			for (int i = 0; i < cur_dir->get_file_count(); i++) {
+				ResourceUID::ID uid = cur_dir->get_file_uid(i);
+				if (uid != ResourceUID::INVALID_ID) {
+					uid_by_path[cur_dir->get_file_path(i)] = uid;
+				}
+			}
+		}
+	}
+
+	for (const String &path : sorted_cache_paths) {
 		if (extension_list_lines.has(path)) {
 			extension_lines.push_back(path);
 		}
 		if (class_by_path.has(path)) {
 			global_class_list.push_back(class_by_path[path]);
 		}
-		ResourceUID::ID uid = EditorFileSystem::get_singleton()->get_file_uid(path);
+		ResourceUID::ID uid = ResourceUID::INVALID_ID;
+		if (!uid_by_path.is_empty()) {
+			const ResourceUID::ID *found_uid = uid_by_path.getptr(path);
+			if (found_uid != nullptr) {
+				uid = *found_uid;
+			}
+		} else if (EditorFileSystem::get_singleton() != nullptr) {
+			uid = EditorFileSystem::get_singleton()->get_file_uid(path);
+		}
 		if (uid != ResourceUID::INVALID_ID) {
 			uid_entries.push_back(Pair<ResourceUID::ID, String>(uid, path));
 		}
@@ -2258,6 +3044,7 @@ bool EditorExportPlatform::_encrypt_and_store_directory(Ref<FileAccess> p_fd, Pa
 Error EditorExportPlatform::save_pack(const Ref<EditorExportPreset> &p_preset, bool p_debug, const String &p_path, Vector<SharedObject> *p_so_files, SaveFileFunction p_save_func, RemoveFileFunction p_remove_func, bool p_embed, int64_t *r_embedded_start, int64_t *r_embedded_size) {
 	EditorProgress ep("savepack", TTR("Packing"), 102, true);
 
+	const bool use_parallel_pack_batch = (p_save_func == nullptr && p_remove_func == nullptr);
 	if (p_save_func == nullptr) {
 		p_save_func = _save_pack_file;
 	}
@@ -2321,7 +3108,18 @@ Error EditorExportPlatform::save_pack(const Ref<EditorExportPreset> &p_preset, b
 	pd.so_files = p_so_files;
 	pd.path = p_path;
 
-	Error err = export_project_files(p_preset, p_debug, p_save_func, p_remove_func, &pd, _pack_add_shared_object);
+	Error err = OK;
+	if (use_parallel_pack_batch && !pd.use_sparse_pck) {
+		BatchPackContext batch_ctx;
+		batch_ctx.pd = &pd;
+		batch_ctx.batch.reserve(PACK_IO_BATCH_SIZE);
+		err = export_project_files(p_preset, p_debug, _save_batched_pack_file, nullptr, &batch_ctx, _batched_pack_add_shared_object);
+		if (err == OK && !batch_ctx.batch.is_empty()) {
+			err = _flush_batched_pack_files(p_preset, &batch_ctx);
+		}
+	} else {
+		err = export_project_files(p_preset, p_debug, p_save_func, p_remove_func, &pd, _pack_add_shared_object);
+	}
 
 	if (err != OK) {
 		add_message(EXPORT_MESSAGE_ERROR, TTR("Save PCK"), TTR("Failed to export project files."));
