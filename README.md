@@ -1,6 +1,6 @@
 # Godot Engine — With much faster build times for big games
 
-This is a fork of [Godot Engine](https://github.com/godotengine/godot) (`4.9-dev`) focused on **much faster project export and shader baking build times**, drop-in compatible with standard Godot projects and `.pck` formats. The gains in performance for the build system are particularly striking on big games with `10,000+`-asset.
+This is a fork of [Godot Engine](https://github.com/godotengine/godot) (`4.9-dev`) focused on **much faster project export and shader baking build times**, drop-in compatible with standard Godot projects and `.pck` formats. The gains in performance for the build system are particularly striking on big games with `10,000+`-asset. Importantly, this fork does not change the final exported packages; it simply fixes a few bugs that are at the root of the slow building times of Godot and parallelizes the building process so that you get your exports done quicker.
 
 ### Highlights & Build-Time Gains
 
@@ -8,6 +8,17 @@ This is a fork of [Godot Engine](https://github.com/godotengine/godot) (`4.9-dev
 - **Up to `16x` faster** warm exports (`155.8s` → `9.5s`) and **`3x` faster** cold exports on `10,000+`-asset 3D projects. For our commercial multi-platform release pipeline for instance, the entire build flow went from **`90 minutes` down to `9 minutes`**.
 - **Cross-build `ShaderBaker` reuse & multi-API fix:** Reuses previously baked shaders across builds, automatically invalidates edited `.gdshader` / `.gdshaderinc` dependencies, and fixes missing 3D scene shaders when exporting across graphics APIs (such as Windows `Direct3D 12` followed by Linux `Vulkan`).
 - **Multi-core, delta-friendly `.pck` packing:** Parallelizes `.import` preparation and `.pck` file I/O + MD5 hashing across CPU cores, eliminates quadratic UID lookup and CLI log bottlenecks on large asset counts, and outputs deterministic `.pck` archives for smaller patch/CDN deltas.
+
+| Project | Export Scenario | Regular Godot | Godot-With-Fast-Export | Speedup & Correctness Impact |
+| :--- | :--- | :---: | :---: | :--- |
+| **`godotengine/tps-demo`** | Win Warm (`d3d12`) | `9.46s` | **`5.68s`** | **`1.67x faster`** |
+| **`godotengine/tps-demo`** | Linux Warm (`vulkan`) | `7.65s` *(6/90 scene shaders)* | **`5.68s`** *(90/90 scene shaders)* | **`1.35x faster`** + fixes `84` missing Vulkan scene groups |
+| **`RodZill4/material-maker`** | Win Warm (`d3d12`) | `13.28s` | **`8.94s`** | **`1.49x faster`** |
+| **`RodZill4/material-maker`** | Linux Warm (`vulkan`) | `10.41s` *(6/30 scene shaders)* | **`8.87s`** *(30/30 scene shaders)* | **`1.17x faster`** + fixes `24` missing Vulkan scene groups |
+| **`scale-12k`** (`22,405` entries) | Win Cold (`d3d12`) | `390.56s` | **`129.96s`** | **`3.01x faster`** |
+| **`scale-12k`** (`22,405` entries) | Win Warm (`d3d12`) | `155.83s` | **`9.46s`** | **`16.47x faster`** (`11,095` res + `146` shader groups reused) |
+| **`scale-12k`** (`22,405` entries) | Linux After Win (`vulkan`) | `146.82s` *(6/72 scene shaders)* | **`14.27s`** *(72/72 scene shaders)* | **`10.29x faster`** + fixes `66` missing Vulkan scene groups |
+| **`scale-12k`** (`22,405` entries) | Linux Warm (`vulkan`) | `155.68s` *(6/72 scene shaders)* | **`9.38s`** *(72/72 scene shaders)* | **`16.60x faster`** |
 
 ### Branches
 
