@@ -5,7 +5,7 @@ This is a fork of [Godot Engine](https://github.com/godotengine/godot) (`4.9-dev
 ### Highlights & Build-Time Gains
 
 - **`1.5x–1.7x` faster** repeat exports on small and medium 3D projects (such as `godotengine/tps-demo` and `Material Maker`).
-- **Up to `16x` faster** warm exports (`155.8s` → `9.5s`) and **`3x` faster** cold exports on `10,000+`-asset 3D projects—cutting a commercial multi-platform release pipeline from **`90 minutes` down to `9 minutes`**.
+- **Up to `16x` faster** warm exports (`155.8s` → `9.5s`) and **`3x` faster** cold exports on `10,000+`-asset 3D projects. For our commercial multi-platform release pipeline for instance, the entire build flow went from **`90 minutes` down to `9 minutes`**.
 - **Cross-build `ShaderBaker` reuse & multi-API fix:** Reuses previously baked shaders across builds, automatically invalidates edited `.gdshader` / `.gdshaderinc` dependencies, and fixes missing 3D scene shaders when exporting across graphics APIs (such as Windows `Direct3D 12` followed by Linux `Vulkan`).
 - **Multi-core, delta-friendly `.pck` packing:** Parallelizes `.import` preparation and `.pck` file I/O + MD5 hashing across CPU cores, eliminates quadratic UID lookup and CLI log bottlenecks on large asset counts, and outputs deterministic `.pck` archives for smaller patch/CDN deltas.
 
