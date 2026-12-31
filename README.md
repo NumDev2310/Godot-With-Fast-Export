@@ -1,6 +1,6 @@
 # Godot Engine — With much faster build times for big games
 
-This is a fork of [Godot Engine](https://github.com/godotengine/godot) (`4.9-dev`) focused on **much faster project export and shader baking build times**, drop-in compatible with standard Godot projects and `.pck` formats. The gains in performance for the build system are particularly striking on big games with `10,000+` assets. Importantly, this fork does not change the final exported packages; it simply fixes a few bugs that are at the root of the slow building times of Godot, optimizes the delta-friendliness of `.pck` files, and parallelizes the building process so that you get your exports quicker.
+This is a fork of [Godot Engine](https://github.com/godotengine/godot) (**Godot 4.8 Stable** and `4.9-dev`) focused on **much faster project export and shader baking build times**, drop-in compatible with standard Godot projects and `.pck` formats. The gains in performance for the build system are particularly striking on big games with `10,000+` assets. Importantly, this fork does not change the final exported packages; it simply fixes a few bugs that are at the root of the slow building times of Godot, optimizes the delta-friendliness of `.pck` files, and parallelizes the building process so that you get your exports quicker.
 
 ### Highlights & Build-Time Gains
 
@@ -24,8 +24,9 @@ This is a fork of [Godot Engine](https://github.com/godotengine/godot) (`4.9-dev
 
 ### Branches
 
-- **`all-4-prs-combined`:** Recommended branch with all four export and `ShaderBaker` improvements integrated together.
-- **`pr1-*` through `pr4-*`:** Individual single-commit branches forked directly from upstream `master` (`b729a56c89`) for developers who prefer to cherry-pick specific change.
+- **[`4.8-all-prs-combined`](https://github.com/NumDev2310/Godot-With-Fast-Export/tree/4.8-all-prs-combined) *(Recommended — Godot 4.8 Stable)*:** All four export and `ShaderBaker` improvements on official `4.8-stable`—compatible out of the box with official `4.8.stable` export templates from [godotengine.org](https://godotengine.org/download).
+- **[`all-4-prs-combined`](https://github.com/NumDev2310/Godot-With-Fast-Export/tree/all-4-prs-combined) *(Godot 4.9-dev)*:** All four export and `ShaderBaker` improvements integrated together on `4.9-dev` (`master`).
+- **`pr1-*` through `pr4-*`:** Individual single-commit branches forked directly from upstream `master` (`b729a56c89`) for developers who prefer to cherry-pick specific changes.
 
 ### Fork status
 
